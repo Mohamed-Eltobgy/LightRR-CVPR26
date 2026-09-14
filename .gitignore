@@ -1,0 +1,33 @@
+# datasets and checkpoints are not part of the repo
+datasets_link/
+datasets_link
+checkpoints/
+checkpoints
+**/results/
+**/web/
+outputs/
+unneeded_logs/
+data/*.zip
+weights/*
+
+# released weights are tracked, see weights/
+*.whl
+
+# python
+__pycache__/
+*.py[cod]
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+
+# editors / misc
+.vscode/
+.idea/
+*.swp
+.DS_Store
+*.log

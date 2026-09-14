@@ -1,0 +1,21 @@
+# Core dependencies for LightRR (SIRR)
+# Tested with: Python 3.8, CUDA 12.2, torch 2.4.0
+
+torch==2.4.0
+torchvision==0.19.0
+timm==0.9.12
+einops==0.7.0
+numpy==1.26.2
+scipy==1.11.4
+opencv-python==4.8.1.78
+Pillow==10.1.0
+PyWavelets==1.4.1
+scikit-image
+matplotlib
+
+# mamba-ssm and causal-conv1d need CUDA toolkits matching your torch build.
+# Option A: build from source
+#   pip install causal-conv1d==1.4.0
+#   pip install mamba-ssm==2.2.2
+# Option B: use the prebuilt wheel shipped with this package (cp38 / cu122 / torch2.4)
+#   pip install mamba_ssm-2.2.2+cu122torch2.4cxx11abiFALSE-cp38-cp38-linux_x86_64.whl

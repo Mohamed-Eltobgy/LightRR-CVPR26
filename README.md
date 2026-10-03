@@ -169,6 +169,8 @@ python scripts/count_model_params.py --inet LightRR_9M
 
 ## Released checkpoint
 
+Download the **w/o Nature** checkpoint from [Baidu Netdisk](https://pan.baidu.com/s/1hHmA2Ufh5zbJQ5tDZWMzxw?pwd=u6ln) (extraction code: `u6ln`).
+
 | File | `--inet` | Params | Notes |
 |---|---|---|---|
 | `weights/lightrr/lightrr_ep58.pt` | `LightRR_9M` | 9.50 M | best epoch of the `w/o Nature` training setting |

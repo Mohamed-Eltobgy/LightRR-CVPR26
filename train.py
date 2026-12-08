@@ -47,7 +47,7 @@ def _build_dual_train_loader(opt, datadir):
         fns = read_fns(join(datadir, 'train/VOCdevkit/top1k_VOC2012_224_train_png.txt'))
         train_dataset = datasets.DSRDataset(datadir_syn, fns, size=opt.max_dataset_size, enable_transforms=True)
     elif syn_set == "all":
-        fns = read_fns(join(datadir, 'train/VOCdevkit/VOC2012_224_train_png.txt'))
+        fns = read_fns(join(datadir, 'train/VOC2012_224_train_png.txt'))
         train_dataset = datasets.DSRDataset(datadir_syn, fns, size=opt.max_dataset_size, enable_transforms=True)
     elif opt.SynTrain_set.isdigit():
         train_dataset = datasets.DSRDataset(datadir_syn, size=int(opt.SynTrain_set), enable_transforms=True)
@@ -152,7 +152,7 @@ def main():
     else:
         _set_learning_rate(engine, opt.lr)
 
-    while engine.epoch <= opt.nEpochs:
+    while engine.epoch < opt.nEpochs:
         if engine.epoch >= 20:
             engine.model.opt.lambda_gan = 0.01  # gan loss is added after epoch
 

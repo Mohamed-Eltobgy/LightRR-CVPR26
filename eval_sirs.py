@@ -22,7 +22,6 @@ datadir = os.path.join(opt.base_dir, 'test')
 
 # Define evaluation/test dataset
 eval_dataset_real = datasets.DSRTestDataset(join(datadir, f'real20_420'),
-                                             fns=read_fns('data/real_test.txt'),
                                              if_align=opt.if_align)
 eval_dataset_postcard = datasets.DSRTestDataset(join(datadir, 'SIR2/PostcardDataset'),
                                                  if_align=opt.if_align)

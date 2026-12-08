@@ -214,7 +214,7 @@ class DSRDataset(BaseDataset):
         self.paths = sorted(make_dataset(datadir, fns), key=sortkey)
         if size is not None:
             if size >= len(self.paths):
-                size == len(self.paths)
+                size = len(self.paths)
             self.paths = np.random.choice(self.paths, size)
 
         self.syn_model = ReflectionSynthesis_RDNet()

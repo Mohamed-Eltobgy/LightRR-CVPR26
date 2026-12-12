@@ -1,0 +1,44 @@
+------------ Options -------------
+SynTrain_set: all
+base_dir: ./datasets_link/reflection-removal
+batchSize: 4
+checkpoints_dir: /kaggle/working/training_outputs
+data_root: /kaggle/input/datasets/mohamedeltobgy/sirs-dataset/sirs
+dataset: sirs_dataset
+debug: False
+debug_eval: False
+distill_epochs: 40
+gan_type: rasgan
+gpu_ids: [0]
+if_align: True
+inet: LightRR_9M
+init_type: edsr
+isTrain: True
+lambda_distill: 1.0
+lambda_gan: 0.01
+lambda_vgg: 0.01
+loss: losses
+lr: 0.0002
+max_dataset_size: None
+model: sirs_baseline_distill
+nEpochs: 1
+nThreads: 2
+name: lightrr_ddp_test
+no_log: False
+no_verbose: False
+preset: S
+real20_size: 420
+resume: False
+resume_epoch: None
+save_epoch_freq: 1
+savedir: /kaggle/working/training_outputs/lightrr_ddp_test/Dec08_215002_2026
+seed: 2018
+selected: None
+serial_batches: False
+short_eval: False
+supp_eval: False
+val_size: 999999
+wd: 0
+weight_dir: 
+weight_path: None
+-------------- End ----------------

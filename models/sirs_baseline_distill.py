@@ -250,8 +250,7 @@ class LightRRDistill(LightRRTrainingBase):
             self.lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(self.optimizer_G,
                                                                            T_max=opt.nEpochs, 
                                                                            eta_min=1e-6,
-                                                                           last_epoch=-1,
-                                                                           verbose=False)
+                                                                           last_epoch=-1)
             self._init_optimizer([self.optimizer_G])
             
         if opt.resume:

@@ -1,0 +1,9 @@
+Suggestion 1:
+ Cross-band attention variant
+
+`--inet LightRR_9M_CBA` adds Restormer-style channel cross-attention to every
+AFM block: the LL band after the selective scan is the query and the
+LH/HL/HH bands are the keys and values. The result is added back to LL through
+a zero-initialised per-channel scale. `LightRR_9M` is unchanged, so the
+released checkpoint still loads into it; `LightRR_9M_CBA` has extra layers and
+must be trained from scratch.

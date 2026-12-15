@@ -26,6 +26,51 @@ if torch.cuda.is_available():
     idwt = idwt.cuda()
 NEG_INF = -1000000
 
+
+class CrossBandChannelAttention(nn.Module):
+    """Restormer-style (MDTA) channel cross-attention between DWT bands.
+
+    Query: the LL band after the selective scan. Keys/values: the LH/HL/HH
+    bands. Attention is computed over channels (C/heads x C/heads per head),
+    so its cost grows linearly with the number of pixels. The result is added
+    to LL through a zero-initialised per-channel scale, so every block starts
+    out behaving like the baseline AFM block.
+    """
+    def __init__(self, channels, num_heads=1, bias=False):
+        super().__init__()
+        assert channels % num_heads == 0, "channels must be divisible by num_heads"
+        self.num_heads = num_heads
+        self.temperature = nn.Parameter(torch.ones(1, num_heads, 1, 1))
+
+        self.q_dwconv = nn.Conv2d(channels, channels, kernel_size=3, padding=1,
+                                  groups=channels, bias=bias)
+        # Grouped 1x1: each channel's LH/HL/HH responses -> one key and one value.
+        self.kv = nn.Conv2d(channels * 3, channels * 2, kernel_size=1,
+                            groups=channels, bias=bias)
+        self.kv_dwconv = nn.Conv2d(channels * 2, channels * 2, kernel_size=3, padding=1,
+                                   groups=channels * 2, bias=bias)
+        self.gamma = nn.Parameter(torch.zeros(1, channels, 1, 1))
+
+    def forward(self, ll, lh, hl, hh):
+        b, c, h, w = ll.shape
+        q = self.q_dwconv(ll)
+
+        # Interleave per channel ([lh_0, hl_0, hh_0, lh_1, ...]) for the grouped conv;
+        # output channels come out as [k_0, v_0, k_1, v_1, ...].
+        hf = torch.stack([lh, hl, hh], dim=2).reshape(b, c * 3, h, w)
+        kv = self.kv_dwconv(self.kv(hf)).reshape(b, c, 2, h, w)
+        k, v = kv[:, :, 0], kv[:, :, 1]
+
+        q = q.reshape(b, self.num_heads, c // self.num_heads, h * w)
+        k = k.reshape(b, self.num_heads, c // self.num_heads, h * w)
+        v = v.reshape(b, self.num_heads, c // self.num_heads, h * w)
+        q = F.normalize(q, dim=-1)
+        k = F.normalize(k, dim=-1)
+
+        attn = torch.softmax(q @ k.transpose(-2, -1) * self.temperature, dim=-1)
+        out = (attn @ v).reshape(b, c, h, w)
+        return ll + self.gamma * out
+
 class AFM_LowFrequencySSM(nn.Module):
     """Paper: low-frequency Mamba/SSM branch inside the AFM block.
 
@@ -49,6 +94,7 @@ class AFM_LowFrequencySSM(nn.Module):
             bias=False,
             device=None,
             dtype=None,
+            cross_band=False,
             **kwargs,
     ):
         factory_kwargs = {"device": device, "dtype": dtype}
@@ -113,6 +159,12 @@ class AFM_LowFrequencySSM(nn.Module):
         self.out_norm = nn.LayerNorm(self.d_inner)
         self.out_proj = nn.Linear(self.d_inner, self.d_model, bias=bias, **factory_kwargs)
         self.dropout = nn.Dropout(dropout) if dropout > 0. else None
+
+        # Optional LL-query / high-frequency key-value channel attention.
+        self.cross_band_attn = None
+        if cross_band:
+            self.cross_band_attn = CrossBandChannelAttention(
+                self.d_inner, num_heads=max(1, self.d_inner // 64))
 
     @staticmethod
     def dt_init(dt_rank, d_inner, dt_scale=1.0, dt_init="random", dt_min=0.001, dt_max=0.1, dt_init_floor=1e-4,
@@ -220,6 +272,8 @@ class AFM_LowFrequencySSM(nn.Module):
         y_ll = y1_ll + y2_ll + y3_ll + y4_ll
         # 将y_ll从(B, C, L)重塑为(B, C, H, W)以匹配其他高频部分的维度
         y_ll = y_ll.view(B, -1, H // 2, W // 2)
+        if self.cross_band_attn is not None:
+            y_ll = self.cross_band_attn(y_ll, x_lh, x_hl, x_hh)
         
         # iDWT2D
         y = self.idwt(torch.cat([y_ll, x_lh, x_hl, x_hh], dim=1))
@@ -289,7 +343,8 @@ class AFMStage(nn.Module):
                  drop_path=0.,
                  d_state=16,
                  mlp_ratio=2.,
-                 use_checkpoint=False):
+                 use_checkpoint=False,
+                 cross_band=False):
 
         super().__init__()
         self.dim = dim
@@ -306,7 +361,8 @@ class AFMStage(nn.Module):
                 norm_layer=nn.LayerNorm,
                 attn_drop_rate=0,
                 d_state=d_state,
-                expand=self.mlp_ratio))
+                expand=self.mlp_ratio,
+                cross_band=cross_band))
 
     def forward(self, x):
         for blk in self.blocks:
@@ -404,7 +460,8 @@ class LightRR(nn.Module):
                  pre_num_dims=[64, 128, 256, 512], 
                  d_state=16,
                  bias=False,
-                 drop_path_rate=0.0,):
+                 drop_path_rate=0.0,
+                 cross_band=False,):
         super().__init__()
         
         self.embeddings = nn.ModuleList([
@@ -421,16 +478,16 @@ class LightRR(nn.Module):
         self.encoders = nn.ModuleList([
             AFMStage(num_dims[0], num_blocks[0], 
                        drop_path=dpr[sum(num_blocks[:0]):sum(num_blocks[:1])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             AFMStage(num_dims[1], num_blocks[1], 
                        drop_path=dpr[sum(num_blocks[:1]):sum(num_blocks[:2])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             AFMStage(num_dims[2], num_blocks[2], 
                        drop_path=dpr[sum(num_blocks[:2]):sum(num_blocks[:3])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             AFMStage(num_dims[3], num_blocks[3], 
                        drop_path=dpr[sum(num_blocks[:3]):sum(num_blocks[:4])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             ])
 
         self.middlers = nn.ModuleList([
@@ -439,13 +496,13 @@ class LightRR(nn.Module):
             #            d_state=d_state, mlp_ratio=mlp_ratio),
             AFMStage(num_dims[2], num_blocks[2], 
                        drop_path=dpr[sum(num_blocks[:2]):sum(num_blocks[:3])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             AFMStage(num_dims[1], num_blocks[1], 
                        drop_path=dpr[sum(num_blocks[:1]):sum(num_blocks[:2])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             AFMStage(num_dims[0], num_blocks[0],
                        drop_path=dpr[sum(num_blocks[:0]):sum(num_blocks[:1])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             ])
         
         self.ups = nn.ModuleList([WSU(num_ch) for num_ch in num_dims[1:][::-1]])
@@ -462,16 +519,16 @@ class LightRR(nn.Module):
         self.decoders = nn.ModuleList([
             AFMStage(num_dims[3], num_blocks[3], 
                        drop_path=dpr[sum(num_blocks[:3]):sum(num_blocks[:4])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             AFMStage(num_dims[2], num_blocks[2], 
                        drop_path=dpr[sum(num_blocks[:2]):sum(num_blocks[:3])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             AFMStage(num_dims[1], num_blocks[1], 
                        drop_path=dpr[sum(num_blocks[:1]):sum(num_blocks[:2])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             AFMStage(num_dims[0]*2, num_blocks[0], 
                        drop_path=dpr[sum(num_blocks[:0]):sum(num_blocks[:1])],
-                       d_state=d_state, mlp_ratio=mlp_ratio),
+                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             ])
                 
         self.output_t_s = nn.ModuleList([

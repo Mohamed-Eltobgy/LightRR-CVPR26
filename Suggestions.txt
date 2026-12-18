@@ -7,3 +7,34 @@ LH/HL/HH bands are the keys and values. The result is added back to LL through
 a zero-initialised per-channel scale. `LightRR_9M` is unchanged, so the
 released checkpoint still loads into it; `LightRR_9M_CBA` has extra layers and
 must be trained from scratch.
+
+Suggestion 2:
+ Wavelet-first AFM (Approach 1)
+
+`--inet LightRR_9M_WF` reorders every AFM block so the Haar DWT runs before any
+channel projection. Only the LL band is expanded (in_proj), passed through the
+depthwise conv and the four-direction SSM, gated and projected back (out_proj),
+all at half resolution. LH/HL/HH stay at width C: depthwise 3x3 + SiLU, then
+one C -> C 1x1 projection shared by the three bands. IDWT then returns to full
+resolution. Original blocks run in_proj/out_proj at full resolution and widen
+the HF bands to 2C even though they bypass the SSM.
+Estimated effect (not measured): dense projection cost per block drops from
+6*C^2*H*W to about 2.25*C^2*H*W, roughly halving total model FLOPs; the shared
+HF projection adds about C^2 parameters per block (about +0.7M in total).
+Combinable with `cross_band=True` (cross-band attention then runs on the
+projected LL at width C).
+
+Suggestion 3:
+ Hybrid NAF-Mamba (Approach 2)
+
+`--inet LightRR_9M_NAF` replaces the high-resolution AFM stages with NAFBlocks
+(NAFNet, ECCV 2022): encoder stages at 224x224 and 112x112, and the decoder
+stage at 112x112. The three skip-path middlers (8 AFM blocks in total) become
+one NAFBlock each. The 56x56 and 28x28 encoder/decoder stages keep AFM blocks,
+which model global reflection structure. NAFBlocks are fully parallel (no long
+sequential scans at L = 12,544 / 3,136), and start as identity mappings.
+Estimated effect (not measured): about -0.8M parameters; the main expected
+gain is wall-clock latency rather than FLOPs.
+`--inet LightRR_9M_WF_NAF` combines Approaches 1 and 2 (wavelet-first AFM in
+the remaining 56x56 and 28x28 stages).
+All three variants must be trained from scratch; `LightRR_9M` is unchanged.

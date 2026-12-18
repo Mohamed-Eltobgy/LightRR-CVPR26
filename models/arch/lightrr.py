@@ -95,10 +95,12 @@ class AFM_LowFrequencySSM(nn.Module):
             device=None,
             dtype=None,
             cross_band=False,
+            wavelet_first=False,
             **kwargs,
     ):
         factory_kwargs = {"device": device, "dtype": dtype}
         super().__init__()
+        self.wavelet_first = wavelet_first
         self.d_model = d_model
         self.d_state = d_state
         self.d_conv = d_conv
@@ -115,7 +117,8 @@ class AFM_LowFrequencySSM(nn.Module):
         self.d_state = d_state
         self.dt_rank = math.ceil(self.d_model / 16) if dt_rank == "auto" else dt_rank
         self.DWT_d_inner = self.d_inner
-        self.dwt_dwconv_dim = self.d_inner * 4
+        # Wavelet-first: the depthwise conv only sees the expanded LL band.
+        self.dwt_dwconv_dim = self.d_inner if wavelet_first else self.d_inner * 4
         
         self.DWConv2d = nn.Conv2d(
             in_channels=self.dwt_dwconv_dim,
@@ -160,11 +163,23 @@ class AFM_LowFrequencySSM(nn.Module):
         self.out_proj = nn.Linear(self.d_inner, self.d_model, bias=bias, **factory_kwargs)
         self.dropout = nn.Dropout(dropout) if dropout > 0. else None
 
+        if wavelet_first:
+            # High-frequency bands stay at width d_model: depthwise 3x3, then one
+            # d_model -> d_model projection shared by LH/HL/HH.
+            self.hf_dwconv = nn.Conv2d(
+                3 * self.d_model, 3 * self.d_model, kernel_size=d_conv,
+                padding=(d_conv - 1) // 2, groups=3 * self.d_model, bias=conv_bias,
+                **factory_kwargs)
+            self.hf_proj = nn.Conv2d(self.d_model, self.d_model, kernel_size=1,
+                                     bias=bias, **factory_kwargs)
+
         # Optional LL-query / high-frequency key-value channel attention.
+        # Wavelet-first applies it after the LL output projection (width d_model).
         self.cross_band_attn = None
         if cross_band:
+            cba_dim = self.d_model if wavelet_first else self.d_inner
             self.cross_band_attn = CrossBandChannelAttention(
-                self.d_inner, num_heads=max(1, self.d_inner // 64))
+                cba_dim, num_heads=max(1, cba_dim // 64))
 
     @staticmethod
     def dt_init(dt_rank, d_inner, dt_scale=1.0, dt_init="random", dt_min=0.001, dt_max=0.1, dt_init_floor=1e-4,
@@ -255,7 +270,39 @@ class AFM_LowFrequencySSM(nn.Module):
 
         return out_y[:, 0], inv_y[:, 0], wh_y, invwh_y
 
+    def forward_wavelet_first(self, x: torch.Tensor):
+        """DWT first, then expand/scan/gate/project only the LL band at half resolution."""
+        B, H, W, C = x.shape
+        h, w = H // 2, W // 2
+
+        coeffs = self.dwt(x.permute(0, 3, 1, 2).contiguous())  # [B, 4C, h, w]: LL, LH, HL, HH
+        x_ll, x_hf = coeffs[:, :C], coeffs[:, C:]
+
+        # Low frequency: projection -> DWConv -> 4-direction SSM -> gate -> projection.
+        xz = self.in_proj(x_ll.permute(0, 2, 3, 1).contiguous())
+        x_ll, z = xz.chunk(2, dim=-1)
+        x_ll = self.act(self.DWConv2d(x_ll.permute(0, 3, 1, 2).contiguous()))
+        y1_ll, y2_ll, y3_ll, y4_ll = self.forward_core(x_ll)
+        y_ll = (y1_ll + y2_ll + y3_ll + y4_ll).view(B, -1, h, w)
+        y_ll = self.out_norm(y_ll.permute(0, 2, 3, 1).contiguous()) * F.silu(z)
+        y_ll = self.out_proj(y_ll).permute(0, 3, 1, 2).contiguous()  # [B, C, h, w]
+
+        # High frequency: depthwise conv + shared channel mixing, no expansion.
+        x_hf = self.act(self.hf_dwconv(x_hf))
+        x_hf = self.hf_proj(x_hf.view(B * 3, C, h, w)).view(B, 3 * C, h, w)
+
+        if self.cross_band_attn is not None:
+            y_ll = self.cross_band_attn(y_ll, *torch.split(x_hf, C, dim=1))
+
+        out = self.idwt(torch.cat([y_ll, x_hf], dim=1)).permute(0, 2, 3, 1).contiguous()
+        if self.dropout is not None:
+            out = self.dropout(out)
+        return out
+
     def forward(self, x: torch.Tensor, **kwargs):
+        if self.wavelet_first:
+            return self.forward_wavelet_first(x)
+
         B, H, W, C = x.shape
 
         xz = self.in_proj(x)
@@ -344,7 +391,8 @@ class AFMStage(nn.Module):
                  d_state=16,
                  mlp_ratio=2.,
                  use_checkpoint=False,
-                 cross_band=False):
+                 cross_band=False,
+                 wavelet_first=False):
 
         super().__init__()
         self.dim = dim
@@ -362,7 +410,8 @@ class AFMStage(nn.Module):
                 attn_drop_rate=0,
                 d_state=d_state,
                 expand=self.mlp_ratio,
-                cross_band=cross_band))
+                cross_band=cross_band,
+                wavelet_first=wavelet_first))
 
     def forward(self, x):
         for blk in self.blocks:
@@ -370,6 +419,74 @@ class AFMStage(nn.Module):
                 x = checkpoint.checkpoint(blk, x)
             else:
                 x = blk(x)
+        return x
+
+
+class LayerNorm2d(nn.Module):
+    """LayerNorm over the channel dimension of a [B, C, H, W] tensor."""
+    def __init__(self, channels, eps=1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.bias = nn.Parameter(torch.zeros(channels))
+        self.eps = eps
+
+    def forward(self, x):
+        mu = x.mean(1, keepdim=True)
+        var = (x - mu).pow(2).mean(1, keepdim=True)
+        x = (x - mu) / torch.sqrt(var + self.eps)
+        return x * self.weight.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)
+
+
+class SimpleGate(nn.Module):
+    def forward(self, x):
+        x1, x2 = x.chunk(2, dim=1)
+        return x1 * x2
+
+
+class NAFBlock(nn.Module):
+    """NAFNet block (Chen et al., ECCV 2022): gated depthwise conv + simplified channel attention + gated FFN.
+
+    beta/gamma start at zero, so each block starts as an identity mapping.
+    """
+    def __init__(self, c, dw_expand=2, ffn_expand=2):
+        super().__init__()
+        dw_channel = c * dw_expand
+        self.conv1 = nn.Conv2d(c, dw_channel, kernel_size=1)
+        self.conv2 = nn.Conv2d(dw_channel, dw_channel, kernel_size=3, padding=1, groups=dw_channel)
+        self.conv3 = nn.Conv2d(dw_channel // 2, c, kernel_size=1)
+        self.sca = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(dw_channel // 2, dw_channel // 2, kernel_size=1),
+        )
+        self.sg = SimpleGate()
+
+        ffn_channel = ffn_expand * c
+        self.conv4 = nn.Conv2d(c, ffn_channel, kernel_size=1)
+        self.conv5 = nn.Conv2d(ffn_channel // 2, c, kernel_size=1)
+
+        self.norm1 = LayerNorm2d(c)
+        self.norm2 = LayerNorm2d(c)
+        self.beta = nn.Parameter(torch.zeros(1, c, 1, 1))
+        self.gamma = nn.Parameter(torch.zeros(1, c, 1, 1))
+
+    def forward(self, inp):
+        x = self.sg(self.conv2(self.conv1(self.norm1(inp))))
+        x = self.conv3(x * self.sca(x))
+        y = inp + x * self.beta
+
+        x = self.conv5(self.sg(self.conv4(self.norm2(y))))
+        return y + x * self.gamma
+
+
+class NAFStage(nn.Module):
+    """Stack of NAFBlocks; drop-in replacement for an AFMStage (same [B, C, H, W] in/out)."""
+    def __init__(self, dim, num_blocks):
+        super().__init__()
+        self.blocks = nn.ModuleList([NAFBlock(dim) for _ in range(num_blocks)])
+
+    def forward(self, x):
+        for blk in self.blocks:
+            x = blk(x)
         return x
        
 ##########################################################################
@@ -461,7 +578,9 @@ class LightRR(nn.Module):
                  d_state=16,
                  bias=False,
                  drop_path_rate=0.0,
-                 cross_band=False,):
+                 cross_band=False,
+                 wavelet_first=False,
+                 hybrid_naf=False,):
         super().__init__()
         
         self.embeddings = nn.ModuleList([
@@ -474,35 +593,32 @@ class LightRR(nn.Module):
         # Drop Path Rate参数设置：从0线性增长到drop_path_rate
         # 为每个block分配不同的drop path rate，前面的block使用较小的drop rate，后面的block使用较大的drop rate
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, sum(num_blocks))]
+        dps = [dpr[sum(num_blocks[:i]):sum(num_blocks[:i + 1])] for i in range(len(num_blocks))]
+
+        def stage(dim, depth, drop_path, local=False):
+            # hybrid_naf: high-resolution ("local") stages use NAFBlocks instead of AFM blocks.
+            if hybrid_naf and local:
+                return NAFStage(dim, depth)
+            return AFMStage(dim, depth, drop_path=drop_path, d_state=d_state, mlp_ratio=mlp_ratio,
+                            cross_band=cross_band, wavelet_first=wavelet_first)
 
         self.encoders = nn.ModuleList([
-            AFMStage(num_dims[0], num_blocks[0], 
-                       drop_path=dpr[sum(num_blocks[:0]):sum(num_blocks[:1])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
-            AFMStage(num_dims[1], num_blocks[1], 
-                       drop_path=dpr[sum(num_blocks[:1]):sum(num_blocks[:2])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
-            AFMStage(num_dims[2], num_blocks[2], 
-                       drop_path=dpr[sum(num_blocks[:2]):sum(num_blocks[:3])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
-            AFMStage(num_dims[3], num_blocks[3], 
-                       drop_path=dpr[sum(num_blocks[:3]):sum(num_blocks[:4])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
+            stage(num_dims[0], num_blocks[0], dps[0], local=True),   # 224x224
+            stage(num_dims[1], num_blocks[1], dps[1], local=True),   # 112x112
+            stage(num_dims[2], num_blocks[2], dps[2]),               # 56x56
+            stage(num_dims[3], num_blocks[3], dps[3]),               # 28x28
             ])
 
+        # Skip-path refinement of the LL features before CrossScaleFusion.
+        # hybrid_naf: one NAFBlock per scale instead of a full AFM stage.
+        middler_depths = [1, 1, 1] if hybrid_naf else [num_blocks[2], num_blocks[1], num_blocks[0]]
         self.middlers = nn.ModuleList([
             # Paper ablation/alternative: no extra bottleneck AFM stage.
             #            drop_path=dpr[sum(num_blocks[:3]):sum(num_blocks[:4])],
             #            d_state=d_state, mlp_ratio=mlp_ratio),
-            AFMStage(num_dims[2], num_blocks[2], 
-                       drop_path=dpr[sum(num_blocks[:2]):sum(num_blocks[:3])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
-            AFMStage(num_dims[1], num_blocks[1], 
-                       drop_path=dpr[sum(num_blocks[:1]):sum(num_blocks[:2])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
-            AFMStage(num_dims[0], num_blocks[0],
-                       drop_path=dpr[sum(num_blocks[:0]):sum(num_blocks[:1])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
+            stage(num_dims[2], middler_depths[0], dps[2], local=True),  # 28x28
+            stage(num_dims[1], middler_depths[1], dps[1], local=True),  # 56x56
+            stage(num_dims[0], middler_depths[2], dps[0], local=True),  # 112x112
             ])
         
         self.ups = nn.ModuleList([WSU(num_ch) for num_ch in num_dims[1:][::-1]])
@@ -517,18 +633,13 @@ class LightRR(nn.Module):
         ])
 
         self.decoders = nn.ModuleList([
-            AFMStage(num_dims[3], num_blocks[3], 
-                       drop_path=dpr[sum(num_blocks[:3]):sum(num_blocks[:4])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
-            AFMStage(num_dims[2], num_blocks[2], 
-                       drop_path=dpr[sum(num_blocks[:2]):sum(num_blocks[:3])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
-            AFMStage(num_dims[1], num_blocks[1], 
-                       drop_path=dpr[sum(num_blocks[:1]):sum(num_blocks[:2])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
-            AFMStage(num_dims[0]*2, num_blocks[0], 
-                       drop_path=dpr[sum(num_blocks[:0]):sum(num_blocks[:1])],
-                       d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
+            stage(num_dims[3], num_blocks[3], dps[3]),               # 28x28
+            stage(num_dims[2], num_blocks[2], dps[2]),               # 56x56
+            stage(num_dims[1], num_blocks[1], dps[1], local=True),   # 112x112
+            # Unused in decode_from_features. Restore for checkpoints with decoders.3.* keys.
+            # AFMStage(num_dims[0]*2, num_blocks[0],
+            #            drop_path=dpr[sum(num_blocks[:0]):sum(num_blocks[:1])],
+            #            d_state=d_state, mlp_ratio=mlp_ratio, cross_band=cross_band),
             ])
                 
         self.output_t_s = nn.ModuleList([
